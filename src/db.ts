@@ -83,6 +83,14 @@ export function initDb(dbPath?: string): void {
 }
 
 function runMigrations(): void {
+  // Migration: the pre-review files table used a global PRIMARY KEY (id).
+  // Binaries are re-uploaded by the frontend on next sync, so drop + recreate.
+  const legacyFilesSql = (db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='files'").get() as any)?.sql as string | undefined;
+  if (legacyFilesSql && !legacyFilesSql.includes('PRIMARY KEY (project_id, id)')) {
+    db.exec('DROP TABLE files');
+    logger.info('Migrated: dropped legacy files table (global id PK)');
+  }
+
   db.exec(`
     CREATE TABLE IF NOT EXISTS tenants (
       id               TEXT PRIMARY KEY,
@@ -110,6 +118,15 @@ function runMigrations(): void {
       updated_at  TEXT NOT NULL,
       version     INTEGER NOT NULL DEFAULT 1,
       is_deleted  INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS files (
+      project_id  TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      id          TEXT NOT NULL,
+      mime_type   TEXT NOT NULL,
+      data_url    TEXT NOT NULL,
+      created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (project_id, id)
     );
 
     CREATE TABLE IF NOT EXISTS element_versions (
@@ -329,6 +346,40 @@ export function deleteElement(id: string, projectId?: string): boolean {
   recordVersion(id, newVersion, existing.data, 'delete', p);
   deleteFts(id);
   return true;
+}
+
+// ── Files (image binaries as dataURLs) ──────────────────────────────────
+
+export interface PersistedFile {
+  id: string;
+  mimeType: string;
+  dataURL: string;
+}
+
+export function setFile(id: string, file: PersistedFile, projectId?: string): void {
+  db.prepare(
+    `INSERT INTO files (id, project_id, mime_type, data_url) VALUES (?, ?, ?, ?)
+     ON CONFLICT(project_id, id) DO UPDATE SET mime_type = excluded.mime_type, data_url = excluded.data_url`
+  ).run(id, pid(projectId), file.mimeType || 'image/png', file.dataURL);
+}
+
+export function getAllFiles(projectId?: string): PersistedFile[] {
+  const rows = db.prepare(
+    'SELECT id, mime_type, data_url FROM files WHERE project_id = ?'
+  ).all(pid(projectId)) as { id: string; mime_type: string; data_url: string }[];
+  return rows.map(r => ({ id: r.id, mimeType: r.mime_type, dataURL: r.data_url }));
+}
+
+export function deleteFile(id: string, projectId?: string): boolean {
+  const info = db.prepare('DELETE FROM files WHERE id = ? AND project_id = ?').run(id, pid(projectId));
+  return info.changes > 0;
+}
+
+export function countElementsWithFileId(fileId: string, projectId?: string): number {
+  const row = db.prepare(
+    "SELECT COUNT(*) as count FROM elements WHERE project_id = ? AND is_deleted = 0 AND json_extract(data, '$.fileId') = ?"
+  ).get(pid(projectId), fileId) as { count: number };
+  return row.count;
 }
 
 export function getAllElements(projectId?: string): ServerElement[] {

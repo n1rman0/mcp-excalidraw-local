@@ -72,6 +72,8 @@ function App(): JSX.Element {
     parseInt(localStorage.getItem('excalidraw-last-sync-version') ?? '0', 10)
   )
   const lastSyncedElementsRef = useRef<Map<string, ServerElement>>(new Map())
+  const latestFilesRef = useRef<Record<string, any>>({})
+  const uploadedFileIdsRef = useRef<Set<string>>(new Set())
   const lastReceivedSyncVersionRef = useRef<number>(0)
   const isResyncingRef = useRef<boolean>(false)
 
@@ -86,6 +88,57 @@ function App(): JSX.Element {
   const searchInputRef = useRef<HTMLInputElement | null>(null)
 
   // Keep refs in sync so closures (WebSocket handlers) always see latest values
+
+  // FIX(image-persistence): this Excalidraw version keeps pasted/dropped image
+  // binaries in an in-memory file store that never reaches onChange's files
+  // argument or IndexedDB, so a refresh loses every pasted image. Excalidraw
+  // derives the element's fileId as SHA-1(file bytes) — so we capture image
+  // files at the source and store them server-side under their future fileId.
+  useEffect(() => {
+    const capture = async (fileList: File[]): Promise<void> => {
+      for (const file of fileList) {
+        if (!file.type.startsWith('image/')) continue
+        try {
+          const buf = await file.arrayBuffer()
+          const digest = await crypto.subtle.digest('SHA-1', buf)
+          const fid = Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('')
+          if (uploadedFileIdsRef.current.has(fid)) continue
+          const dataURL = await new Promise<string>((res, rej) => {
+            const r = new FileReader()
+            r.onload = () => res(r.result as string)
+            r.onerror = () => rej(r.error)
+            r.readAsDataURL(file)
+          })
+          const res = await fetch('/api/files', {
+            method: 'POST',
+            headers: tenantHeaders(),
+            body: JSON.stringify({ files: { [fid]: { id: fid, mimeType: file.type, dataURL } } })
+          })
+          if (res.ok) {
+            uploadedFileIdsRef.current.add(fid)
+            latestFilesRef.current[fid] = { id: fid, mimeType: file.type, dataURL }
+          }
+        } catch (e) {
+          console.error('[filefix] paste capture failed:', e)
+        }
+      }
+    }
+    const onPaste = (e: ClipboardEvent): void => {
+      const files = Array.from(e.clipboardData?.files ?? [])
+      if (files.length > 0) capture(files)
+    }
+    const onDrop = (e: DragEvent): void => {
+      const files = Array.from(e.dataTransfer?.files ?? [])
+      if (files.length > 0) capture(files)
+    }
+    window.addEventListener('paste', onPaste, true)
+    window.addEventListener('drop', onDrop, true)
+    return () => {
+      window.removeEventListener('paste', onPaste, true)
+      window.removeEventListener('drop', onDrop, true)
+    }
+  }, [])
+
   useEffect(() => {
     excalidrawAPIRef.current = excalidrawAPI
   }, [excalidrawAPI])
@@ -148,7 +201,10 @@ function App(): JSX.Element {
 
   // Trailing debounce: resets on every change, fires after user is idle.
   // Only active when auto-save is on.
-  const handleCanvasChange = (): void => {
+  const handleCanvasChange = (elements?: readonly any[], _appState?: any, files?: Record<string, any>): void => {
+    if (files && Object.keys(files).length > 0) {
+      latestFilesRef.current = { ...latestFilesRef.current, ...files }
+    }
     if (!autoSave) return
 
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current)
@@ -158,7 +214,16 @@ function App(): JSX.Element {
 
       const elements = excalidrawAPI.getSceneElements()
       const hash = computeElementHash(elements)
-      if (hash === lastSyncedHashRef.current) return
+      // FIX(image-persistence): a new image binary can arrive after the element
+      // hash settled (dataURL lands asynchronously) — hash-only gating would
+      // never upload it. Force a sync when an unuploaded binary exists.
+      const rawFiles = (excalidrawAPI as any).getFiles?.() ?? {}
+      const apiFiles = rawFiles instanceof Map ? Object.fromEntries(rawFiles) : rawFiles
+      latestFilesRef.current = { ...latestFilesRef.current, ...apiFiles }
+      const pendingUpload = Object.keys(latestFilesRef.current).some(
+        id => !uploadedFileIdsRef.current.has(id) && typeof latestFilesRef.current[id]?.dataURL === 'string'
+      )
+      if (!pendingUpload && hash === lastSyncedHashRef.current) return
 
       syncToBackend()
     }, DEBOUNCE_MS)
@@ -183,6 +248,23 @@ function App(): JSX.Element {
 
   const loadExistingElements = async (): Promise<void> => {
     try {
+      // FIX(image-persistence): load image files BEFORE elements. updateScene drops
+      // image elements whose fileId has no binary, which then triggered a false
+      // "deleted" delta on the next sync (images never survived refresh).
+      const filesRes = await fetch('/api/files', { headers: tenantHeaders() })
+      const filesData = await filesRes.json()
+      const serverFiles: Record<string, any> = filesData?.files ?? {}
+      if (filesData.success && filesData.files) {
+        const fileValues = Object.values(filesData.files) as any[]
+        if (fileValues.length > 0 && excalidrawAPI) {
+          excalidrawAPI.addFiles(fileValues)
+          for (const f of fileValues) {
+            uploadedFileIdsRef.current.add(f.id)
+            latestFilesRef.current[f.id] = f
+          }
+        }
+      }
+
       const response = await fetch('/api/elements', { headers: tenantHeaders() })
       const result: ApiResponse = await response.json()
 
@@ -194,12 +276,14 @@ function App(): JSX.Element {
         }
         const cleanedElements = result.elements.map(cleanElementForExcalidraw)
         const hasNativeFormat = cleanedElements.some((el: any) => el.containerId)
+        // FIX(image-persistence): pass files INLINE with updateScene — addFiles()
+        // alone does not trigger image renders for freshly restored scenes.
         if (hasNativeFormat) {
           const validated = validateAndFixBindings(cleanedElements)
-          excalidrawAPI?.updateScene({ elements: validated as any })
+          excalidrawAPI?.updateScene({ elements: validated as any, files: serverFiles as any })
         } else {
           const convertedElements = convertElementsPreservingImageProps(cleanedElements)
-          excalidrawAPI?.updateScene({ elements: convertedElements })
+          excalidrawAPI?.updateScene({ elements: convertedElements, files: serverFiles as any })
         }
 
         // Populate sync baseline so deletions are detected on next sync
@@ -227,17 +311,6 @@ function App(): JSX.Element {
         lastSyncedHashRef.current = computeElementHash(sceneElements)
       }
 
-      // Also load files (image data)
-      try {
-        const filesRes = await fetch('/api/files', { headers: tenantHeaders() })
-        const filesData = await filesRes.json()
-        if (filesData.success && filesData.files) {
-          const fileValues = Object.values(filesData.files) as any[]
-          if (fileValues.length > 0 && excalidrawAPI) {
-            excalidrawAPI.addFiles(fileValues)
-          }
-        }
-      } catch {}
     } catch (error) {
       console.error('Error loading existing elements:', error)
     }
@@ -707,6 +780,10 @@ function App(): JSX.Element {
             const fileValues = Object.values(data.files) as any[]
             if (fileValues.length > 0) {
               api.addFiles(fileValues)
+              for (const f of fileValues) {
+                uploadedFileIdsRef.current.add(f.id)
+                latestFilesRef.current[f.id] = f
+              }
             }
           }
           break
@@ -907,6 +984,38 @@ function App(): JSX.Element {
 
     try {
       const currentElements = excalidrawAPI.getSceneElements()
+
+      // Persist image binaries BEFORE elements so fileIds resolve after reload.
+      // NOTE: this Excalidraw version passes an EMPTY files object via onChange —
+      // the authoritative binary store is the API's getFiles().
+      try {
+        const rawFiles = (excalidrawAPI as any).getFiles?.() ?? {}
+        const apiFiles = rawFiles instanceof Map ? Object.fromEntries(rawFiles) : rawFiles
+        latestFilesRef.current = { ...latestFilesRef.current, ...apiFiles }
+        const files = latestFilesRef.current
+        ;((window as any).__dbg ||= {}).syncCalls = ((window as any).__dbg.syncCalls || 0) + 1
+        ;((window as any).__dbg).syncFileKeys = Object.keys(files)
+        const newFiles: Record<string, any> = {}
+        for (const el of currentElements) {
+          if (el.type === 'image' && el.fileId && !uploadedFileIdsRef.current.has(el.fileId)) {
+            const f = files[el.fileId]
+            if (f && typeof f.dataURL === 'string') newFiles[el.fileId] = f
+          }
+        }
+        if (Object.keys(newFiles).length > 0) {
+          const filesRes = await fetch('/api/files', {
+            method: 'POST',
+            headers: tenantHeaders(),
+            body: JSON.stringify({ files: newFiles })
+          })
+          if (filesRes.ok) {
+            for (const id of Object.keys(newFiles)) uploadedFileIdsRef.current.add(id)
+          }
+        }
+      } catch (fileErr) {
+        console.error('Failed to sync image files:', fileErr)
+      }
+
       const activeElements = currentElements.filter(el => !el.isDeleted)
       const backendElements = normalizeForBackend(activeElements)
 
@@ -921,10 +1030,18 @@ function App(): JSX.Element {
         }
       }
       // Detect deletions: elements in last sync but not current
-      for (const [id] of lastSyncedElementsRef.current) {
-        if (!currentMap.has(id)) {
-          changes.push({ id, action: 'delete' })
+      const skippedImageDeletes: string[] = []
+      for (const [id, prevEl] of lastSyncedElementsRef.current) {
+        if (currentMap.has(id)) continue
+        // FIX(image-persistence): if an image's binary never loaded in THIS tab,
+        // the element was dropped by updateScene — that is not a user deletion.
+        // Skip the delete so the other tab's image is not wiped server-wide.
+        const fid = (prevEl as any)?.fileId
+        if (prevEl?.type === 'image' && fid && !uploadedFileIdsRef.current.has(fid) && !latestFilesRef.current[fid]) {
+          skippedImageDeletes.push(id)
+          continue
         }
+        changes.push({ id, action: 'delete' })
       }
 
       const response = await fetch('/api/elements/sync/v2', {
@@ -970,6 +1087,12 @@ function App(): JSX.Element {
         // Update tracking state
         lastSyncVersionRef.current = result.currentSyncVersion
         localStorage.setItem('excalidraw-last-sync-version', String(result.currentSyncVersion))
+        // Keep skipped-delete image ids in the baseline: this tab could not have
+        // judged them, so a later sync must still be able to emit a real delete.
+        for (const id of skippedImageDeletes) {
+          const prevEl = lastSyncedElementsRef.current.get(id)
+          if (prevEl) currentMap.set(id, prevEl)
+        }
         lastSyncedElementsRef.current = currentMap
         lastSyncedHashRef.current = computeElementHash(currentElements)
         setSyncStatus('idle')

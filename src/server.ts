@@ -267,6 +267,18 @@ wss.on('connection', (ws: WebSocket) => {
     tenant: { id: tenant.id, name: tenant.name, workspace_path: tenant.workspace_path }
   }));
 
+  // Review fix 6: send files BEFORE elements — an image element applied before
+  // its binary arrives is dropped by updateScene and then falsely "deleted".
+  {
+    const allFiles: Record<string, ExcalidrawFile> = {};
+    for (const f of store.getAllFiles(fallbackProjectId)) {
+      allFiles[f.id] = { id: f.id, mimeType: f.mimeType, dataURL: f.dataURL, created: Date.now() };
+    }
+    if (Object.keys(allFiles).length > 0) {
+      ws.send(JSON.stringify({ type: 'files_added', files: allFiles }));
+    }
+  }
+
   // For backward compatibility: also send initial_elements immediately.
   // New FE versions will ignore this and use hello_ack instead.
   const initialMessage: InitialElementsMessage = {
@@ -274,15 +286,6 @@ wss.on('connection', (ws: WebSocket) => {
     elements: store.getAllElements(fallbackProjectId)
   };
   ws.send(JSON.stringify(initialMessage));
-
-  // Send any stored files (image data)
-  if (files.size > 0) {
-    const allFiles: Record<string, ExcalidrawFile> = {};
-    for (const [id, file] of files) {
-      allFiles[id] = file;
-    }
-    ws.send(JSON.stringify({ type: 'files_added', files: allFiles }));
-  }
 
   // Send sync status to new client
   const syncMessage: SyncStatusMessage = {
@@ -555,6 +558,16 @@ app.delete('/api/elements/clear', (req: Request, res: Response) => {
     const projId = resolveTenantProject(req);
     const count = store.clearElements(projId);
 
+    // Review fix 7: no elements left reference any file — wipe them all.
+    try {
+      for (const f of store.getAllFiles(projId)) {
+        store.deleteFile(f.id, projId);
+        files.delete(f.id);
+      }
+    } catch (e) {
+      logger.error('File GC after clear failed:', e);
+    }
+
     const scope = resolveScope(req);
     broadcastToScope(scope.tenantId, scope.projectId, {
       type: 'canvas_cleared',
@@ -597,6 +610,7 @@ app.delete('/api/elements/:id', (req: Request, res: Response) => {
       });
     }
     
+    const deletedElement = store.getElement(id, projId);
     store.deleteElement(id, projId);
 
     const scope = resolveScope(req);
@@ -605,6 +619,7 @@ app.delete('/api/elements/:id', (req: Request, res: Response) => {
       elementId: id!
     };
     broadcastToScope(scope.tenantId, scope.projectId, message);
+    gcFileIfOrphan((deletedElement as any)?.fileId, projId);
     
     res.json({
       success: true,
@@ -1016,7 +1031,9 @@ app.post('/api/elements/sync/v2', (req: Request, res: Response) => {
       feChangeIds.add(id);
 
       if (action === 'delete') {
+        const deletedElement = store.getElement(id, projId);
         store.deleteElement(id, projId);
+        gcFileIfOrphan((deletedElement as any)?.fileId, projId);
         appliedCount++;
       } else if (action === 'upsert' && element) {
         store.setElement(id, element, projId);
@@ -1066,12 +1083,29 @@ app.get('/api/sync/version', (req: Request, res: Response) => {
 
 // ── Files API (image element data) ──
 
-// Get all files
-app.get('/api/files', (_req: Request, res: Response) => {
+// Review fix 7: delete a file whose last referencing element is gone.
+function gcFileIfOrphan(fileId: string | undefined, projId: string | undefined): void {
+  if (!fileId) return;
   try {
+    if (store.countElementsWithFileId(fileId, projId) === 0) {
+      store.deleteFile(fileId, projId);
+      files.delete(fileId);
+      logger.info(`GC: deleted orphaned file ${fileId.slice(0, 12)}`);
+    }
+  } catch (e) {
+    logger.error('File GC failed:', e);
+  }
+}
+
+// Get all files
+app.get('/api/files', (req: Request, res: Response) => {
+  try {
+    // Review fix 3+4: serve the requesting project's files from the DB — the
+    // global cache leaks other tenants' binaries and misses non-active projects.
+    const projId = resolveTenantProject(req);
     const allFiles: Record<string, ExcalidrawFile> = {};
-    for (const [id, file] of files) {
-      allFiles[id] = file;
+    for (const f of store.getAllFiles(projId)) {
+      allFiles[f.id] = { id: f.id, mimeType: f.mimeType, dataURL: f.dataURL, created: Date.now() };
     }
     res.json({ success: true, files: allFiles });
   } catch (error) {
@@ -1088,6 +1122,19 @@ app.post('/api/files', (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: 'files object is required' });
     }
 
+    // Validate BEFORE touching memory or disk: a non-string dataURL would fail
+    // the NOT NULL insert and must not be reported as persisted.
+    for (const [id, fileData] of Object.entries(incoming)) {
+      const file = fileData as ExcalidrawFile;
+      if (!file || typeof file.dataURL !== 'string' || !file.dataURL) {
+        return res.status(400).json({ success: false, error: `files[${id}].dataURL must be a non-empty string` });
+      }
+    }
+
+    // Review fix 3: scope file rows to the request's tenant project, like every
+    // element endpoint — not to the process-global active project.
+    const projId = resolveTenantProject(req);
+
     const addedIds: string[] = [];
     for (const [id, fileData] of Object.entries(incoming)) {
       const file = fileData as ExcalidrawFile;
@@ -1097,10 +1144,20 @@ app.post('/api/files', (req: Request, res: Response) => {
         dataURL: file.dataURL,
         created: file.created || Date.now(),
       });
+      try {
+        store.setFile(id, { id, mimeType: file.mimeType || 'image/png', dataURL: file.dataURL }, projId);
+      } catch (e) {
+        // Review fix 5: a failed durable write must not be reported as success —
+        // the frontend marks ids uploaded from the 200 response.
+        files.delete(id);
+        logger.error('Failed to persist file to DB:', e);
+        return res.status(500).json({ success: false, error: 'file persistence failed' });
+      }
       addedIds.push(id);
     }
 
-    broadcast({
+    const scope = resolveScope(req);
+    broadcastToScope(scope.tenantId, scope.projectId, {
       type: 'files_added',
       files: incoming
     });
@@ -1108,7 +1165,7 @@ app.post('/api/files', (req: Request, res: Response) => {
     res.json({ success: true, addedIds, count: addedIds.length });
   } catch (error) {
     logger.error('Error adding files:', error);
-    res.status(400).json({ success: false, error: (error as Error).message });
+    res.status(500).json({ success: false, error: (error as Error).message });
   }
 });
 
@@ -1116,11 +1173,16 @@ app.post('/api/files', (req: Request, res: Response) => {
 app.delete('/api/files/:id', (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    if (!files.has(id!)) {
-      return res.status(404).json({ success: false, error: `File ${id} not found` });
+    const projId = resolveTenantProject(req);
+    if (!store.deleteFile(id!, projId)) {
+      // fall back to cache-only presence (file not yet flushed to DB)
+      if (!files.has(id!)) {
+        return res.status(404).json({ success: false, error: `File ${id} not found` });
+      }
     }
     files.delete(id!);
-    broadcast({ type: 'file_deleted', fileId: id });
+    const scope = resolveScope(req);
+    broadcastToScope(scope.tenantId, scope.projectId, { type: 'file_deleted', fileId: id });
     res.json({ success: true, message: `File ${id} deleted` });
   } catch (error) {
     logger.error('Error deleting file:', error);
@@ -1547,6 +1609,18 @@ export async function startCanvasServer(): Promise<void> {
   // Ensure the database is initialized when running standalone (e.g. Docker: `node dist/server.js`).
   // When launched via index.ts (MCP entry point), initDb() is a no-op on the second call.
   initDb();
+
+  // Hydrate the in-memory files cache from SQLite (survives server restarts).
+  try {
+    for (const f of store.getAllFiles()) {
+      if (!files.has(f.id)) {
+        files.set(f.id, { id: f.id, mimeType: f.mimeType, dataURL: f.dataURL, created: Date.now() });
+      }
+    }
+    logger.info(`Hydrated ${store.getAllFiles().length} file(s) from DB`);
+  } catch (e) {
+    logger.error('Failed to hydrate files from DB:', e);
+  }
 
   // Pre-flight: check if an existing healthy canvas server is already on this port.
   // We do this BEFORE calling httpServer.listen() because Node's listen() can emit
